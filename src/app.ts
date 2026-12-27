@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Request, Response, NextFunction } from 'express';
 import express from 'express';
@@ -27,13 +28,20 @@ import {
   UpdateProfileSchema,
   ViewCartInputShape,
 } from './services/schemas.ts';
-import type { TwiggyService } from './services/twiggyService.ts';
+import { SESSION_TTL_MS, type TwiggyService } from './services/twiggyService.ts';
 import type { UserRecord } from './types.ts';
+
+export const SESSION_COOKIE_NAME = 'twiggy_session';
+export const CSRF_COOKIE_NAME = 'twiggy_csrf';
+export const CSRF_HEADER_NAME = 'x-csrf-token';
+const SAFE_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 declare global {
   namespace Express {
     interface Request {
       twiggyUser?: UserRecord;
+      twiggySessionToken?: string;
+      twiggyAuthMethod?: 'bearer' | 'cookie';
     }
   }
 }
@@ -63,6 +71,143 @@ function extractBearerToken(req: Request): string | null {
   if (!header || !header.startsWith('Bearer ')) return null;
   const token = header.slice('Bearer '.length).trim();
   return token.length > 0 ? token : null;
+}
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(rawVal);
+    } catch {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+}
+
+function timingSafeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function generateCsrfToken(): string {
+  return crypto.randomBytes(32).toString('hex');
+}
+
+function formatCookie(
+  name: string,
+  value: string,
+  options: { httpOnly: boolean; maxAgeSeconds: number; expiresIso: string },
+): string {
+  const parts = [
+    `${name}=${encodeURIComponent(value)}`,
+    'Path=/',
+    'SameSite=None',
+    'Secure',
+    'Partitioned',
+    `Max-Age=${Math.max(0, Math.floor(options.maxAgeSeconds))}`,
+    `Expires=${new Date(options.expiresIso).toUTCString()}`,
+  ];
+  if (options.httpOnly) {
+    parts.push('HttpOnly');
+  }
+  return parts.join('; ');
+}
+
+function setSessionCookies(
+  res: Response,
+  sessionToken: string,
+  csrfToken: string,
+  expiresAtIso: string,
+): void {
+  const maxAgeSeconds = Math.max(
+    1,
+    Math.floor((new Date(expiresAtIso).getTime() - Date.now()) / 1000),
+  );
+  res.setHeader('Set-Cookie', [
+    formatCookie(SESSION_COOKIE_NAME, sessionToken, {
+      httpOnly: true,
+      maxAgeSeconds,
+      expiresIso: expiresAtIso,
+    }),
+    formatCookie(CSRF_COOKIE_NAME, csrfToken, {
+      httpOnly: false,
+      maxAgeSeconds,
+      expiresIso: expiresAtIso,
+    }),
+  ]);
+}
+
+function setCsrfCookie(res: Response, csrfToken: string): void {
+  const maxAgeSeconds = Math.floor(SESSION_TTL_MS / 1000);
+  const expiresIso = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+  res.append(
+    'Set-Cookie',
+    formatCookie(CSRF_COOKIE_NAME, csrfToken, {
+      httpOnly: false,
+      maxAgeSeconds,
+      expiresIso,
+    }),
+  );
+}
+
+function clearSessionCookies(res: Response): void {
+  const epochIso = '1970-01-01T00:00:00.000Z';
+  res.setHeader('Set-Cookie', [
+    formatCookie(SESSION_COOKIE_NAME, '', {
+      httpOnly: true,
+      maxAgeSeconds: 0,
+      expiresIso: epochIso,
+    }),
+    formatCookie(CSRF_COOKIE_NAME, '', {
+      httpOnly: false,
+      maxAgeSeconds: 0,
+      expiresIso: epochIso,
+    }),
+  ]);
+}
+
+function getExpectedHost(req: Request): string {
+  const forwarded = req.headers['x-forwarded-host'];
+  const rawForwarded = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  if (rawForwarded && rawForwarded.trim()) {
+    return rawForwarded.split(',')[0].trim().toLowerCase();
+  }
+  return String(req.headers.host ?? '').trim().toLowerCase();
+}
+
+function isOriginAllowed(req: Request, allowlist: Set<string>): boolean {
+  const originHeader = req.headers.origin;
+  if (!originHeader) return true;
+  const origin = String(originHeader).trim();
+  if (!origin || origin === 'null') return true;
+  if (allowlist.has(origin)) return true;
+  try {
+    const parsed = new URL(origin);
+    const expectedHost = getExpectedHost(req);
+    return Boolean(expectedHost) && parsed.host.toLowerCase() === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
+function verifyCookieCsrf(req: Request, allowlist: Set<string>): boolean {
+  if (!isOriginAllowed(req, allowlist)) {
+    return false;
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  const csrfCookie = cookies[CSRF_COOKIE_NAME] ?? '';
+  const headerRaw = req.headers[CSRF_HEADER_NAME];
+  const csrfHeader = (Array.isArray(headerRaw) ? headerRaw[0] : headerRaw ?? '').trim();
+  return timingSafeEqualStrings(csrfCookie, csrfHeader);
 }
 
 function sendError(res: Response, error: unknown): void {
@@ -118,9 +263,13 @@ export function createApp(options: CreateAppOptions) {
     const origin = req.headers.origin;
     if (origin && allowlist.has(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Accept, Mcp-Session-Id');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Authorization, Content-Type, Accept, Mcp-Session-Id, X-CSRF-Token, X-Requested-With',
+      );
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     }
     if (req.method === 'OPTIONS') {
       res.status(204).end();
@@ -151,18 +300,47 @@ export function createApp(options: CreateAppOptions) {
     }
   });
 
-  // Bearer token auth middleware backed by SHA-256 token hash lookup
+  // Dual auth middleware: Authorization: Bearer (API/MCP) OR HttpOnly session cookie (browser SPA)
   const requireUser = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
-      const token = extractBearerToken(req);
-      if (!token) {
+      const bearerToken = extractBearerToken(req);
+      if (bearerToken) {
+        req.twiggyUser = await service.authenticateToken(bearerToken);
+        req.twiggySessionToken = bearerToken;
+        req.twiggyAuthMethod = 'bearer';
+        next();
+        return;
+      }
+
+      const cookies = parseCookies(req.headers.cookie);
+      const cookieToken = cookies[SESSION_COOKIE_NAME]?.trim() ?? '';
+      if (!cookieToken) {
         res.status(401).json({
           error: 'UNAUTHORIZED',
-          message: 'Missing Authorization: Bearer <token> header.',
+          message: 'Please log in to continue.',
         });
         return;
       }
-      req.twiggyUser = await service.authenticateToken(token);
+
+      try {
+        req.twiggyUser = await service.authenticateToken(cookieToken);
+      } catch (authError) {
+        if (isTwiggyError(authError) && authError.statusCode === 401) {
+          clearSessionCookies(res);
+        }
+        throw authError;
+      }
+
+      req.twiggySessionToken = cookieToken;
+      req.twiggyAuthMethod = 'cookie';
+
+      if (!SAFE_HTTP_METHODS.has(req.method.toUpperCase()) && !verifyCookieCsrf(req, allowlist)) {
+        res.status(403).json({
+          error: 'CSRF_VALIDATION_FAILED',
+          message: 'Security verification failed. Please refresh and try again.',
+        });
+        return;
+      }
       next();
     } catch (error) {
       sendError(res, error);
@@ -180,12 +358,21 @@ export function createApp(options: CreateAppOptions) {
     }
   });
 
-  // Account authentication (scrypt password hashing + hashed session tokens)
+  // Account authentication (scrypt password hashing + hashed session tokens in HttpOnly cookies)
   app.post('/api/auth/signup', async (req: Request, res: Response) => {
     try {
+      if (!isOriginAllowed(req, allowlist)) {
+        res.status(403).json({
+          error: 'CSRF_VALIDATION_FAILED',
+          message: 'Cross-origin sign up request blocked.',
+        });
+        return;
+      }
       const parsed = SignUpSchema.parse(req.body ?? {});
       const result = await service.signUp(parsed);
-      res.status(201).json(result);
+      const csrfToken = generateCsrfToken();
+      setSessionCookies(res, result.token, csrfToken, result.expires_at);
+      res.status(201).json({ ...result, csrf_token: csrfToken });
     } catch (error) {
       sendError(res, error);
     }
@@ -193,9 +380,18 @@ export function createApp(options: CreateAppOptions) {
 
   app.post('/api/auth/login', async (req: Request, res: Response) => {
     try {
+      if (!isOriginAllowed(req, allowlist)) {
+        res.status(403).json({
+          error: 'CSRF_VALIDATION_FAILED',
+          message: 'Cross-origin login request blocked.',
+        });
+        return;
+      }
       const parsed = LoginSchema.parse(req.body ?? {});
       const result = await service.logIn(parsed);
-      res.status(200).json(result);
+      const csrfToken = generateCsrfToken();
+      setSessionCookies(res, result.token, csrfToken, result.expires_at);
+      res.status(200).json({ ...result, csrf_token: csrfToken });
     } catch (error) {
       sendError(res, error);
     }
@@ -203,16 +399,28 @@ export function createApp(options: CreateAppOptions) {
 
   app.post('/api/auth/logout', requireUser, async (req: Request, res: Response) => {
     try {
-      const token = extractBearerToken(req);
-      if (token) await service.logOut(token);
+      if (req.twiggySessionToken) {
+        await service.logOut(req.twiggySessionToken);
+      }
+      clearSessionCookies(res);
       res.status(200).json({ ok: true });
     } catch (error) {
       sendError(res, error);
     }
   });
 
-  // Authenticated user profile
+  // Authenticated user profile & session check
   app.get('/api/me', requireUser, (req: Request, res: Response) => {
+    if (req.twiggyAuthMethod === 'cookie') {
+      const cookies = parseCookies(req.headers.cookie);
+      let csrfToken = cookies[CSRF_COOKIE_NAME]?.trim() ?? '';
+      if (!csrfToken) {
+        csrfToken = generateCsrfToken();
+        setCsrfCookie(res, csrfToken);
+      }
+      res.json({ user: service.toPublicUser(req.twiggyUser!), csrf_token: csrfToken });
+      return;
+    }
     res.json({ user: service.toPublicUser(req.twiggyUser!) });
   });
 

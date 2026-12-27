@@ -9,12 +9,11 @@ import {
 } from '../frontendTypes.ts';
 
 interface ProfileViewProps {
-  token: string;
   user: PublicUser;
   onUserUpdated: (user: PublicUser, cityChanged: boolean) => void;
 }
 
-export function ProfileView({ token, user, onUserUpdated }: ProfileViewProps) {
+export function ProfileView({ user, onUserUpdated }: ProfileViewProps) {
   const [supportedCities, setSupportedCities] = useState<string[]>([]);
   const [citiesLoaded, setCitiesLoaded] = useState(false);
 
@@ -54,7 +53,8 @@ export function ProfileView({ token, user, onUserUpdated }: ProfileViewProps) {
     ? supportedCities.find((c) => c.toLowerCase() === city.trim().toLowerCase()) ?? ''
     : '';
 
-  const cityMissingOrUnsupported = citiesLoaded && !isSupportedCity(city);
+  const cityEmpty = !city.trim();
+  const cityUnsupported = citiesLoaded && !cityEmpty && !isSupportedCity(city);
   const willChangeCity =
     Boolean(user.city) &&
     isSupportedCity(city) &&
@@ -72,6 +72,9 @@ export function ProfileView({ token, user, onUserUpdated }: ProfileViewProps) {
     setError(null);
     setSavedMessage(null);
 
+    if (cityEmpty) {
+      return;
+    }
     if (!isSupportedCity(city)) {
       setError("We don't deliver there yet");
       return;
@@ -81,7 +84,7 @@ export function ProfileView({ token, user, onUserUpdated }: ProfileViewProps) {
     try {
       const parsedBudget =
         budget.trim() === '' ? null : Math.max(0, Math.round(Number(budget)));
-      const res = await updateProfile(token, {
+      const res = await updateProfile({
         address,
         city: citySelectValue,
         diet,
@@ -114,21 +117,29 @@ export function ProfileView({ token, user, onUserUpdated }: ProfileViewProps) {
           </p>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-5">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label htmlFor="prof-city" className="block text-sm font-medium text-[#1C1917] mb-1.5">
-                City
-              </label>
+        <form onSubmit={handleSubmit} noValidate className="space-y-5">
+          <div className="space-y-1.5">
+            {supportedCities.length > 0 && (
+              <p className="text-xs text-[#57534E]">
+                We deliver in: {supportedCities.join(', ')}
+              </p>
+            )}
+            <label htmlFor="prof-city" className="block text-sm font-medium text-[#1C1917]">
+              City <span className="text-[#C2410C]" aria-hidden="true">*</span>
+            </label>
+            <div className="flex flex-wrap items-center gap-2.5">
               <select
                 id="prof-city"
+                required
+                aria-required="true"
+                aria-invalid={cityEmpty || cityUnsupported}
                 value={citySelectValue}
                 onChange={(e) => {
                   setCity(e.target.value);
                   setSavedMessage(null);
                   setError(null);
                 }}
-                className="w-full min-h-[44px] rounded-xl border border-[#D6CFC4] bg-white px-3 text-sm text-[#1C1917] focus:outline-none focus:border-[#C2410C]"
+                className="w-full sm:w-64 min-h-[44px] rounded-xl border border-[#D6CFC4] bg-white px-3 text-sm text-[#1C1917] focus:outline-none focus:border-[#C2410C]"
               >
                 <option value="">Select your city</option>
                 {supportedCities.map((c) => (
@@ -137,16 +148,40 @@ export function ProfileView({ token, user, onUserUpdated }: ProfileViewProps) {
                   </option>
                 ))}
               </select>
-              {cityMissingOrUnsupported && (
-                <p className="mt-1.5 text-xs font-medium text-[#9A3412]">
+              {citiesLoaded && cityEmpty && (
+                <span role="alert" className="text-xs font-medium text-[#9A3412]">
+                  Please select a city
+                </span>
+              )}
+              {cityUnsupported && (
+                <span role="alert" className="text-xs font-medium text-[#9A3412]">
                   We don&apos;t deliver there yet
-                </p>
+                </span>
               )}
-              {willChangeCity && (
-                <p className="mt-1.5 text-xs text-[#78716C]">
-                  Changing your city clears your cart and cancels any active order preview.
-                </p>
-              )}
+            </div>
+            {willChangeCity && (
+              <p className="text-xs text-[#78716C] pt-0.5">
+                Changing your city clears your cart and cancels any active order preview.
+              </p>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_200px] gap-4">
+            <div>
+              <label htmlFor="prof-address" className="block text-sm font-medium text-[#1C1917] mb-1.5">
+                House, street and area
+              </label>
+              <input
+                id="prof-address"
+                type="text"
+                value={address}
+                onChange={(e) => {
+                  setAddress(e.target.value);
+                  setSavedMessage(null);
+                }}
+                placeholder="House/Flat, street, area"
+                className="w-full min-h-[44px] rounded-xl border border-[#D6CFC4] bg-white px-3.5 text-sm text-[#1C1917] placeholder:text-[#A8A29E] focus:outline-none focus:border-[#C2410C]"
+              />
             </div>
 
             <div>
@@ -167,23 +202,6 @@ export function ProfileView({ token, user, onUserUpdated }: ProfileViewProps) {
                 className="w-full min-h-[44px] rounded-xl border border-[#D6CFC4] bg-white px-3.5 text-sm font-mono tabular-nums text-[#1C1917] focus:outline-none focus:border-[#C2410C]"
               />
             </div>
-          </div>
-
-          <div>
-            <label htmlFor="prof-address" className="block text-sm font-medium text-[#1C1917] mb-1.5">
-              Delivery address
-            </label>
-            <input
-              id="prof-address"
-              type="text"
-              value={address}
-              onChange={(e) => {
-                setAddress(e.target.value);
-                setSavedMessage(null);
-              }}
-              placeholder="House/Flat, street, landmark"
-              className="w-full min-h-[44px] rounded-xl border border-[#D6CFC4] bg-white px-3.5 text-sm text-[#1C1917] placeholder:text-[#A8A29E] focus:outline-none focus:border-[#C2410C]"
-            />
           </div>
 
           <div>

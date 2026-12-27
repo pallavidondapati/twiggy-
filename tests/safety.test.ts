@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { ApiError, isRetryableReadMethod, requestJson } from '../src/api.ts';
-import { createApp } from '../src/app.ts';
+import { ApiError, isRetryableReadMethod, requestJson, setCsrfToken } from '../src/api.ts';
+import { createApp, CSRF_COOKIE_NAME, CSRF_HEADER_NAME, SESSION_COOKIE_NAME } from '../src/app.ts';
 import { loadDataset } from '../src/db/dataset.ts';
 import { isTransientDbError, PostgresRepository } from '../src/db/postgresRepository.ts';
 import type {
@@ -24,7 +24,7 @@ import {
   type GenieLogEvent,
   type InteractionStreamRequest,
 } from '../src/services/genieChat.ts';
-import { hashToken, TwiggyService } from '../src/services/twiggyService.ts';
+import { hashToken, SESSION_TTL_MS, TwiggyService } from '../src/services/twiggyService.ts';
 import type {
   CartItemRecord,
   ChatMessageRecord,
@@ -2334,6 +2334,246 @@ describe('New chat and Clear chat controls', () => {
     assert.equal(profileAfter.diet, 'veg');
     assert.deepEqual(profileAfter.allergens, ['dairy']);
     assert.equal(profileAfter.budget, 500);
+  });
+});
+
+describe('Dataset cities, secure HttpOnly session cookies, CSRF protection, and logout', () => {
+  const getSetCookies = (res: Response): string[] => {
+    const anyHeaders = res.headers as unknown as { getSetCookie?: () => string[] };
+    if (typeof anyHeaders.getSetCookie === 'function') {
+      return anyHeaders.getSetCookie();
+    }
+    const single = res.headers.get('set-cookie');
+    return single ? [single] : [];
+  };
+
+  const extractCookieValue = (setCookies: string[], name: string): string | null => {
+    const prefix = `${name}=`;
+    for (const raw of setCookies) {
+      const firstPart = raw.split(';')[0].trim();
+      if (firstPart.startsWith(prefix)) {
+        return decodeURIComponent(firstPart.slice(prefix.length));
+      }
+    }
+    return null;
+  };
+
+  it('GET /api/meta/cities returns the exact sorted delivery cities from the dataset', async () => {
+    const res = await jsonRequest('/api/meta/cities');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json?.cities, [
+      'Bengaluru',
+      'Chennai',
+      'Delhi',
+      'Hyderabad',
+      'Mumbai',
+      'Pune',
+    ]);
+  });
+
+  it('issues expiring HttpOnly/Secure/SameSite=None/Partitioned cookies, persists session on refresh, enforces CSRF & Origin checks, expires cleanly, and clears on logout', async () => {
+    const email = `cookie.${Date.now()}@example.com`;
+    const signupRes = await fetch(`${baseUrl}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email,
+        password: 'safe-password-999',
+        city: 'Pune',
+        address: '10 Baner Road',
+        diet: 'veg',
+      }),
+    });
+    assert.equal(signupRes.status, 201);
+    const signupBody = (await signupRes.json()) as {
+      user: { email: string; city: string; address: string };
+      csrf_token: string;
+      expires_at: string;
+    };
+    assert.equal(signupBody.user.city, 'Pune');
+    assert.equal(signupBody.user.address, '10 Baner Road');
+    assert.ok(signupBody.csrf_token.length >= 32);
+
+    const setCookies = getSetCookies(signupRes);
+    const sessionCookieLine = setCookies.find((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`));
+    const csrfCookieLine = setCookies.find((c) => c.startsWith(`${CSRF_COOKIE_NAME}=`));
+    assert.ok(sessionCookieLine, 'Missing session Set-Cookie header');
+    assert.ok(csrfCookieLine, 'Missing CSRF Set-Cookie header');
+    assert.match(sessionCookieLine, /HttpOnly/i);
+    assert.match(sessionCookieLine, /Secure/i);
+    assert.match(sessionCookieLine, /SameSite=None/i);
+    assert.match(sessionCookieLine, /Partitioned/i);
+    assert.match(sessionCookieLine, /Path=\//i);
+    assert.match(sessionCookieLine, /Max-Age=[1-9]\d*/i);
+    assert.match(sessionCookieLine, /Expires=/i);
+    assert.ok(!/HttpOnly/i.test(csrfCookieLine), 'CSRF cookie must not be HttpOnly');
+
+    const sessionVal = extractCookieValue(setCookies, SESSION_COOKIE_NAME)!;
+    const csrfVal = extractCookieValue(setCookies, CSRF_COOKIE_NAME)!;
+    assert.equal(csrfVal, signupBody.csrf_token);
+    const cookieHeader = `${SESSION_COOKIE_NAME}=${encodeURIComponent(sessionVal)}; ${CSRF_COOKIE_NAME}=${encodeURIComponent(csrfVal)}`;
+
+    // Simulate page refresh: GET /api/me with cookie only (no Authorization header)
+    const meRes = await fetch(`${baseUrl}/api/me`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(meRes.status, 200);
+    const meBody = (await meRes.json()) as { user: { email: string; city: string }; csrf_token: string };
+    assert.equal(meBody.user.email, email);
+    assert.equal(meBody.user.city, 'Pune');
+    assert.equal(meBody.csrf_token, csrfVal);
+
+    // If CSRF cookie is missing, GET /api/me re-issues a fresh one
+    const meNoCsrf = await fetch(`${baseUrl}/api/me`, {
+      headers: { Cookie: `${SESSION_COOKIE_NAME}=${encodeURIComponent(sessionVal)}` },
+    });
+    assert.equal(meNoCsrf.status, 200);
+    const refreshedCsrfCookies = getSetCookies(meNoCsrf);
+    assert.ok(refreshedCsrfCookies.some((c) => c.startsWith(`${CSRF_COOKIE_NAME}=`)));
+
+    // Cookie-authenticated mutation WITHOUT X-CSRF-Token must be blocked (403)
+    const noCsrfMut = await fetch(`${baseUrl}/api/cart/items`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookieHeader,
+      },
+      body: JSON.stringify({ dish_id: 'D0001', quantity: 1 }),
+    });
+    assert.equal(noCsrfMut.status, 403);
+    const noCsrfJson = (await noCsrfMut.json()) as { error: string };
+    assert.equal(noCsrfJson.error, 'CSRF_VALIDATION_FAILED');
+
+    // Cookie-authenticated mutation WITH mismatched X-CSRF-Token must be blocked (403)
+    const badCsrfMut = await fetch(`${baseUrl}/api/cart/items`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookieHeader,
+        [CSRF_HEADER_NAME]: 'wrong-token',
+      },
+      body: JSON.stringify({ dish_id: 'D0001', quantity: 1 }),
+    });
+    assert.equal(badCsrfMut.status, 403);
+
+    // Cookie-authenticated mutation WITH valid CSRF token but cross-site Origin must be blocked (403)
+    const crossOriginMut = await fetch(`${baseUrl}/api/cart/items`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookieHeader,
+        [CSRF_HEADER_NAME]: csrfVal,
+        Origin: 'https://evil.example',
+      },
+      body: JSON.stringify({ dish_id: 'D0001', quantity: 1 }),
+    });
+    assert.equal(crossOriginMut.status, 403);
+
+    // Login with cross-site Origin must also be blocked (403)
+    const crossOriginLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil.example',
+      },
+      body: JSON.stringify({ email, password: 'safe-password-999' }),
+    });
+    assert.equal(crossOriginLogin.status, 403);
+
+    // Cookie-authenticated mutation WITH matching X-CSRF-Token and same-host Origin succeeds
+    const validMut = await fetch(`${baseUrl}/api/cart/items`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookieHeader,
+        [CSRF_HEADER_NAME]: csrfVal,
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({ dish_id: 'D0001', quantity: 1 }),
+    });
+    assert.equal(validMut.status, 200);
+
+    // Logout without CSRF header is blocked (403)
+    const badLogout = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(badLogout.status, 403);
+
+    // Proper logout deletes DB session and clears both cookies
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        Cookie: cookieHeader,
+        [CSRF_HEADER_NAME]: csrfVal,
+        Origin: baseUrl,
+      },
+    });
+    assert.equal(logoutRes.status, 200);
+    const logoutCookies = getSetCookies(logoutRes);
+    const clearedSession = logoutCookies.find((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`));
+    const clearedCsrf = logoutCookies.find((c) => c.startsWith(`${CSRF_COOKIE_NAME}=`));
+    assert.ok(clearedSession && /Max-Age=0/i.test(clearedSession));
+    assert.ok(clearedCsrf && /Max-Age=0/i.test(clearedCsrf));
+
+    // Old session cookie no longer works after logout
+    const afterLogout = await fetch(`${baseUrl}/api/me`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(afterLogout.status, 401);
+
+    // Login again, advance clock past SESSION_TTL_MS, verify cookie expires and is cleared
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ email, password: 'safe-password-999' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginSetCookies = getSetCookies(loginRes);
+    const loginSession = extractCookieValue(loginSetCookies, SESSION_COOKIE_NAME)!;
+    const savedTime = currentTime;
+    try {
+      currentTime = new Date(savedTime.getTime() + SESSION_TTL_MS + 60_000);
+      const expiredRes = await fetch(`${baseUrl}/api/me`, {
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${encodeURIComponent(loginSession)}` },
+      });
+      assert.equal(expiredRes.status, 401);
+      const expiredCookies = getSetCookies(expiredRes);
+      assert.ok(
+        expiredCookies.some((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`) && /Max-Age=0/i.test(c)),
+      );
+    } finally {
+      currentTime = savedTime;
+    }
+  });
+
+  it('client requestJson sends credentials: include and attaches X-CSRF-Token only on mutations', async () => {
+    setCsrfToken('csrf-test-token-123');
+    try {
+      const seen: Array<{ method: string; credentials?: RequestCredentials; csrf?: string }> = [];
+      const mockFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        seen.push({
+          method: init?.method ?? 'GET',
+          credentials: init?.credentials,
+          csrf: headers['X-CSRF-Token'],
+        });
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      await requestJson('/api/me', { method: 'GET', fetchImpl: mockFetch });
+      await requestJson('/api/me', { method: 'PUT', body: { city: 'Pune' }, fetchImpl: mockFetch });
+
+      assert.equal(seen[0].credentials, 'include');
+      assert.equal(seen[0].csrf, undefined);
+      assert.equal(seen[1].credentials, 'include');
+      assert.equal(seen[1].csrf, 'csrf-test-token-123');
+    } finally {
+      setCsrfToken(null);
+    }
   });
 });
 

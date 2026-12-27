@@ -5,7 +5,6 @@ import { CuisineIllustration } from './CuisineIllustration.tsx';
 import type { DishMenuItem, PublicRestaurant } from '../frontendTypes.ts';
 
 interface MenuDrawerProps {
-  token: string;
   restaurantId: string;
   busyDishId: string | null;
   onAddDish: (dishId: string) => void;
@@ -13,7 +12,6 @@ interface MenuDrawerProps {
 }
 
 export function MenuDrawer({
-  token,
   restaurantId,
   busyDishId,
   onAddDish,
@@ -30,7 +28,7 @@ export function MenuDrawer({
     let active = true;
     setLoading(true);
     setError(null);
-    fetchRestaurantMenu(token, restaurantId)
+    fetchRestaurantMenu(restaurantId)
       .then((res) => {
         if (!active) return;
         setRestaurant(res.restaurant);
@@ -46,7 +44,7 @@ export function MenuDrawer({
     return () => {
       active = false;
     };
-  }, [token, restaurantId, reloadNonce]);
+  }, [restaurantId, reloadNonce]);
 
   const visibleDishes = safeOnly ? dishes.filter((d) => d.safe_for_user) : dishes;
 

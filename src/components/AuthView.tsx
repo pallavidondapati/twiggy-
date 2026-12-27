@@ -9,7 +9,7 @@ import {
 } from '../frontendTypes.ts';
 
 interface AuthViewProps {
-  onAuthenticated: (token: string, user: PublicUser) => void;
+  onAuthenticated: (user: PublicUser) => void;
 }
 
 export function AuthView({ onAuthenticated }: AuthViewProps) {
@@ -18,7 +18,10 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
   const [password, setPassword] = useState('');
   const [address, setAddress] = useState('');
   const [city, setCity] = useState<string>('');
+  const [cityTouched, setCityTouched] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
   const [supportedCities, setSupportedCities] = useState<string[]>([]);
+  const [citiesLoaded, setCitiesLoaded] = useState(false);
   const [diet, setDiet] = useState<DietType>('veg');
   const [allergens, setAllergens] = useState<string[]>([]);
   const [budget, setBudget] = useState('500');
@@ -29,15 +32,24 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
     let active = true;
     fetchSupportedCities()
       .then((res) => {
-        if (active) setSupportedCities(res.cities);
+        if (!active) return;
+        setSupportedCities(res.cities);
+        setCitiesLoaded(true);
       })
       .catch(() => {
-        if (active) setSupportedCities([]);
+        if (!active) return;
+        setSupportedCities([]);
+        setCitiesLoaded(true);
       });
     return () => {
       active = false;
     };
   }, []);
+
+  const trimmedCity = city.trim();
+  const cityEmpty = !trimmedCity;
+  const cityUnsupported =
+    citiesLoaded && !cityEmpty && !supportedCities.some((c) => c.toLowerCase() === trimmedCity.toLowerCase());
 
   const toggleAllergen = (name: string) => {
     setAllergens((prev) =>
@@ -48,10 +60,28 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setSubmitted(true);
+    if (!email.trim()) {
+      setError('Please enter your email address.');
+      return;
+    }
+    if (mode === 'signup' && password.length < 8) {
+      setError('Password must be at least 8 characters.');
+      return;
+    }
+    if (mode === 'login' && !password) {
+      setError('Please enter your password.');
+      return;
+    }
     if (mode === 'signup') {
-      const normalized = city.trim().toLowerCase();
-      const validCity = supportedCities.some((c) => c.toLowerCase() === normalized);
-      if (!normalized || !validCity) {
+      if (cityEmpty) {
+        setCityTouched(true);
+        return;
+      }
+      const validCity = supportedCities.some(
+        (c) => c.toLowerCase() === trimmedCity.toLowerCase(),
+      );
+      if (!validCity) {
         setError("We don't deliver there yet");
         return;
       }
@@ -60,7 +90,7 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
     try {
       if (mode === 'login') {
         const res = await logIn({ email, password });
-        onAuthenticated(res.token, res.user);
+        onAuthenticated(res.user);
       } else {
         const parsedBudget = budget.trim() === '' ? null : Math.max(0, Math.round(Number(budget)));
         const res = await signUp({
@@ -72,7 +102,7 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
           allergens,
           budget: parsedBudget !== null && Number.isFinite(parsedBudget) ? parsedBudget : 500,
         });
-        onAuthenticated(res.token, res.user);
+        onAuthenticated(res.user);
       }
     } catch (err) {
       if (err instanceof ApiError) {
@@ -104,6 +134,7 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
             onClick={() => {
               setMode('login');
               setError(null);
+              setSubmitted(false);
             }}
             className={`min-h-[44px] text-sm font-medium transition-colors border-b-2 -mb-px ${
               mode === 'login'
@@ -118,6 +149,7 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
             onClick={() => {
               setMode('signup');
               setError(null);
+              setSubmitted(false);
             }}
             className={`min-h-[44px] text-sm font-medium transition-colors border-b-2 -mb-px ${
               mode === 'signup'
@@ -129,7 +161,7 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form onSubmit={handleSubmit} noValidate className="space-y-4">
           <div>
             <label htmlFor="auth-email" className="block text-sm font-medium text-[#1C1917] mb-1.5">
               Email
@@ -168,22 +200,32 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
 
           {mode === 'signup' && (
             <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <div>
-                  <label
-                    htmlFor="signup-city"
-                    className="block text-sm font-medium text-[#1C1917] mb-1.5"
-                  >
-                    City
-                  </label>
+              <div className="pt-1 space-y-1.5">
+                {supportedCities.length > 0 && (
+                  <p className="text-xs text-[#57534E]">
+                    We deliver in: {supportedCities.join(', ')}
+                  </p>
+                )}
+                <label
+                  htmlFor="signup-city"
+                  className="block text-sm font-medium text-[#1C1917]"
+                >
+                  City <span className="text-[#C2410C]" aria-hidden="true">*</span>
+                </label>
+                <div className="flex flex-wrap items-center gap-2.5">
                   <select
                     id="signup-city"
+                    required
+                    aria-required="true"
+                    aria-invalid={(cityEmpty && (cityTouched || submitted)) || cityUnsupported}
                     value={city}
                     onChange={(e) => {
                       setCity(e.target.value);
+                      setCityTouched(true);
                       setError(null);
                     }}
-                    className="w-full min-h-[44px] rounded-xl border border-[#D6CFC4] bg-white px-3 text-sm text-[#1C1917] focus:outline-none focus:border-[#C2410C]"
+                    onBlur={() => setCityTouched(true)}
+                    className="w-full sm:w-52 min-h-[44px] rounded-xl border border-[#D6CFC4] bg-white px-3 text-sm text-[#1C1917] focus:outline-none focus:border-[#C2410C]"
                   >
                     <option value="">Select your city</option>
                     {supportedCities.map((c) => (
@@ -192,24 +234,16 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
                       </option>
                     ))}
                   </select>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="signup-budget"
-                    className="block text-sm font-medium text-[#1C1917] mb-1.5"
-                  >
-                    Default budget (₹)
-                  </label>
-                  <input
-                    id="signup-budget"
-                    type="number"
-                    min={0}
-                    max={100000}
-                    value={budget}
-                    onChange={(e) => setBudget(e.target.value)}
-                    className="w-full min-h-[44px] rounded-xl border border-[#D6CFC4] bg-white px-3.5 text-sm font-mono tabular-nums text-[#1C1917] focus:outline-none focus:border-[#C2410C]"
-                  />
+                  {cityEmpty && (cityTouched || submitted) && (
+                    <span role="alert" className="text-xs font-medium text-[#9A3412]">
+                      Please select a city
+                    </span>
+                  )}
+                  {cityUnsupported && (
+                    <span role="alert" className="text-xs font-medium text-[#9A3412]">
+                      We don&apos;t deliver there yet
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -218,15 +252,33 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
                   htmlFor="signup-address"
                   className="block text-sm font-medium text-[#1C1917] mb-1.5"
                 >
-                  Delivery address
+                  House, street and area
                 </label>
                 <input
                   id="signup-address"
                   type="text"
                   value={address}
                   onChange={(e) => setAddress(e.target.value)}
-                  placeholder="Street, apartment, landmark"
+                  placeholder="House/Flat, street, area"
                   className="w-full min-h-[44px] rounded-xl border border-[#D6CFC4] bg-white px-3.5 text-sm text-[#1C1917] placeholder:text-[#A8A29E] focus:outline-none focus:border-[#C2410C]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="signup-budget"
+                  className="block text-sm font-medium text-[#1C1917] mb-1.5"
+                >
+                  Default budget (₹)
+                </label>
+                <input
+                  id="signup-budget"
+                  type="number"
+                  min={0}
+                  max={100000}
+                  value={budget}
+                  onChange={(e) => setBudget(e.target.value)}
+                  className="w-full min-h-[44px] rounded-xl border border-[#D6CFC4] bg-white px-3.5 text-sm font-mono tabular-nums text-[#1C1917] focus:outline-none focus:border-[#C2410C]"
                 />
               </div>
 
@@ -299,7 +351,7 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
         </form>
 
         <p className="mt-5 text-xs text-[#78716C] text-center">
-          Passwords are hashed and sessions are kept in memory for this tab.
+          Passwords are hashed and you stay signed in with a secure, expiring HttpOnly cookie.
         </p>
       </div>
     </div>

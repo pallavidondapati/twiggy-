@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   LogOut,
+  MapPin,
   MessageSquare,
   MessageSquarePlus,
   Package,
@@ -19,6 +20,7 @@ import {
   confirmAndPlaceOrder,
   fetchCart,
   fetchChatHistory,
+  fetchMe,
   fetchOrder,
   fetchOrders,
   logOut,
@@ -132,8 +134,8 @@ const STARTER_PROMPTS = [
 ];
 
 export function App() {
-  // Session token is held strictly in React state memory (never localStorage/sessionStorage)
-  const [token, setToken] = useState<string | null>(null);
+  // Authentication is maintained via a server-managed HttpOnly cookie (never localStorage/sessionStorage)
+  const [authChecking, setAuthChecking] = useState(true);
   const [user, setUser] = useState<PublicUser | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('chat');
 
@@ -174,11 +176,11 @@ export function App() {
     setTrackedOrderId(nextOrder.id);
   }, []);
 
-  const loadWorkspace = useCallback(async (authToken: string) => {
+  const loadWorkspace = useCallback(async () => {
     const [chatRes, cartRes, ordersRes] = await Promise.all([
-      fetchChatHistory(authToken),
-      fetchCart(authToken),
-      fetchOrders(authToken),
+      fetchChatHistory(),
+      fetchCart(),
+      fetchOrders(),
     ]);
     setMessages(chatRes.messages);
     setPreview(chatRes.preview);
@@ -189,15 +191,39 @@ export function App() {
     }
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    fetchMe()
+      .then(async (res) => {
+        if (!active) return;
+        setUser(res.user);
+        try {
+          await loadWorkspace();
+        } catch (err) {
+          if (active) {
+            setChatError(err instanceof Error ? err.message : 'Failed to load workspace.');
+          }
+        }
+      })
+      .catch(() => {
+        if (active) setUser(null);
+      })
+      .finally(() => {
+        if (active) setAuthChecking(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [loadWorkspace]);
+
   const handleAuthenticated = useCallback(
-    async (newToken: string, newUser: PublicUser) => {
-      setToken(newToken);
+    async (newUser: PublicUser) => {
       setUser(newUser);
       setActiveTab('chat');
       setChatError(null);
       setConfirmError(null);
       try {
-        await loadWorkspace(newToken);
+        await loadWorkspace();
       } catch (err) {
         setChatError(err instanceof Error ? err.message : 'Failed to load workspace.');
       }
@@ -207,14 +233,13 @@ export function App() {
 
   const handleLogout = async () => {
     abortRef.current?.abort();
-    if (token) {
+    if (user) {
       try {
-        await logOut(token);
+        await logOut();
       } catch {
         // Always clear client memory on logout
       }
     }
-    setToken(null);
     setUser(null);
     setMessages([]);
     setCart(null);
@@ -236,7 +261,7 @@ export function App() {
 
   const sendMessage = async (rawText: string) => {
     const text = rawText.trim();
-    if (!token || !text || streaming || sendingRef.current) return;
+    if (!user || !text || streaming || sendingRef.current) return;
 
     sendingRef.current = true;
     setDraft('');
@@ -262,7 +287,6 @@ export function App() {
 
     try {
       await streamGenieChat(
-        token,
         text,
         (event) => {
           if (event.type === 'text_delta') {
@@ -306,19 +330,19 @@ export function App() {
       setStreaming(false);
       abortRef.current = null;
       // Keep cart/preview in sync after every turn
-      if (token) {
-        fetchCart(token).then(setCart).catch(() => {});
+      if (user) {
+        fetchCart().then(setCart).catch(() => {});
       }
     }
   };
 
   const handleCartDelta = async (dishId: string, delta: number) => {
-    if (!token) return;
+    if (!user) return;
     setBusyDishId(dishId);
     setChatError(null);
     setConfirmError(null);
     try {
-      const nextCart = await updateCartItemDelta(token, dishId, delta);
+      const nextCart = await updateCartItemDelta(dishId, delta);
       setCart(nextCart);
       // Any cart change invalidates unused confirmations server-side
       setPreview(null);
@@ -330,12 +354,12 @@ export function App() {
   };
 
   const handleRemoveItem = async (dishId: string) => {
-    if (!token) return;
+    if (!user) return;
     setBusyDishId(dishId);
     setChatError(null);
     setConfirmError(null);
     try {
-      const nextCart = await removeCartItem(token, dishId);
+      const nextCart = await removeCartItem(dishId);
       setCart(nextCart);
       setPreview(null);
     } catch (err) {
@@ -346,12 +370,12 @@ export function App() {
   };
 
   const handleClearCart = async () => {
-    if (!token) return;
+    if (!user) return;
     setBusyDishId('__all__');
     setChatError(null);
     setConfirmError(null);
     try {
-      const nextCart = await clearCart(token);
+      const nextCart = await clearCart();
       setCart(nextCart);
       setPreview(null);
     } catch (err) {
@@ -362,12 +386,12 @@ export function App() {
   };
 
   const handlePreviewOrder = async () => {
-    if (!token) return;
+    if (!user) return;
     setPreviewBusy(true);
     setChatError(null);
     setConfirmError(null);
     try {
-      const nextPreview = await previewOrder(token);
+      const nextPreview = await previewOrder();
       setPreview(nextPreview);
       setActiveTab('chat');
     } catch (err) {
@@ -378,17 +402,17 @@ export function App() {
   };
 
   const handleConfirmOrder = async (confirmationId: string, secondApprovalTotal?: number) => {
-    if (!token) return;
+    if (!user) return;
     setConfirmBusy(true);
     setConfirmError(null);
     try {
-      const placed = await confirmAndPlaceOrder(token, {
+      const placed = await confirmAndPlaceOrder({
         confirmation_id: confirmationId,
         second_approval_total: secondApprovalTotal,
       });
       setPreview(null);
       upsertOrder(placed);
-      const nextCart = await fetchCart(token);
+      const nextCart = await fetchCart();
       setCart(nextCart);
       setMessages((prev) => [
         ...prev,
@@ -408,11 +432,11 @@ export function App() {
   };
 
   const handleAdvanceOrder = async (orderId: string) => {
-    if (!token) return;
+    if (!user) return;
     setBusyOrderId(orderId);
     setChatError(null);
     try {
-      const updated = await advanceOrderStatus(token, orderId);
+      const updated = await advanceOrderStatus(orderId);
       upsertOrder(updated);
     } catch (err) {
       setChatError(err instanceof ApiError ? err.message : 'Could not advance order status.');
@@ -422,11 +446,11 @@ export function App() {
   };
 
   const handleCancelOrder = async (orderId: string) => {
-    if (!token) return;
+    if (!user) return;
     setBusyOrderId(orderId);
     setChatError(null);
     try {
-      const updated = await cancelOrder(token, orderId);
+      const updated = await cancelOrder(orderId);
       upsertOrder(updated);
     } catch (err) {
       setChatError(err instanceof ApiError ? err.message : 'Could not cancel order.');
@@ -436,10 +460,10 @@ export function App() {
   };
 
   const handleRefreshOrder = async (orderId: string) => {
-    if (!token) return;
+    if (!user) return;
     setBusyOrderId(orderId);
     try {
-      const updated = await fetchOrder(token, orderId);
+      const updated = await fetchOrder(orderId);
       upsertOrder(updated);
     } catch {
       // keep existing order state
@@ -465,12 +489,12 @@ export function App() {
   };
 
   const handleNewChat = async () => {
-    if (!token || streaming || sendingRef.current || chatActionBusy) return;
+    if (!user || streaming || sendingRef.current || chatActionBusy) return;
     setChatActionBusy(true);
     setChatError(null);
     setConfirmingClear(false);
     try {
-      const result = await startNewChat(token);
+      const result = await startNewChat();
       setMessages([]);
       setStreamText('');
       setStreamTools([]);
@@ -485,11 +509,11 @@ export function App() {
   };
 
   const handleConfirmClearChat = async () => {
-    if (!token || streaming || sendingRef.current || chatActionBusy) return;
+    if (!user || streaming || sendingRef.current || chatActionBusy) return;
     setChatActionBusy(true);
     setChatError(null);
     try {
-      const result = await clearChatHistory(token);
+      const result = await clearChatHistory();
       setMessages([]);
       setStreamText('');
       setStreamTools([]);
@@ -505,7 +529,15 @@ export function App() {
     }
   };
 
-  if (!token || !user) {
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-[#FAF8F5] flex items-center justify-center px-4">
+        <p className="text-sm text-[#78716C]">Loading Twiggy Genie...</p>
+      </div>
+    );
+  }
+
+  if (!user) {
     return <AuthView onAuthenticated={handleAuthenticated} />;
   }
 
@@ -567,14 +599,13 @@ export function App() {
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-4 sm:py-6">
         {activeTab === 'profile' && (
           <ProfileView
-            token={token}
             user={user}
             onUserUpdated={(updated, cityChanged) => {
               setUser(updated);
               setPreview(null);
               if (cityChanged) {
                 setCart(null);
-                fetchCart(token).then(setCart).catch(() => {});
+                fetchCart().then(setCart).catch(() => {});
               }
             }}
           />
@@ -600,9 +631,15 @@ export function App() {
             >
               <div className="px-4 py-3 border-b border-[#E8E2D9] flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <p className="text-sm font-semibold text-[#1C1917]">Genie Assistant</p>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <p className="text-sm font-semibold text-[#1C1917]">Genie Assistant</p>
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-[#9A3412]">
+                      <MapPin className="w-3.5 h-3.5 shrink-0" />
+                      <span>{user.city || 'No city selected'}</span>
+                    </span>
+                  </div>
                   <p className="text-xs text-[#78716C] truncate">
-                    {user.diet} · {allergenSummary} · {user.city || 'No delivery city set'}
+                    {user.diet} · {allergenSummary}
                     {user.budget !== null ? ` · ₹${user.budget} budget` : ''}
                   </p>
                 </div>
@@ -861,7 +898,6 @@ export function App() {
 
       {menuRestaurantId && (
         <MenuDrawer
-          token={token}
           restaurantId={menuRestaurantId}
           busyDishId={busyDishId}
           onAddDish={(dishId) => handleCartDelta(dishId, 1)}

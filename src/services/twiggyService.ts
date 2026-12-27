@@ -367,18 +367,18 @@ export class TwiggyService {
     return { token: rawToken, user: this.toPublicUser(created) };
   }
 
-  private async issueSession(userId: string): Promise<string> {
+  private async issueSession(userId: string): Promise<{ token: string; expiresAt: string }> {
     const rawToken = `tgs_${crypto.randomBytes(32).toString('base64url')}`;
     const nowDate = this.now();
-    const expiresAt = new Date(nowDate.getTime() + SESSION_TTL_MS);
+    const expiresAt = new Date(nowDate.getTime() + SESSION_TTL_MS).toISOString();
     await this.repo.createSession({
       id: `SES_${crypto.randomUUID()}`,
       user_id: userId,
       token_hash: hashToken(rawToken),
-      expires_at: expiresAt.toISOString(),
+      expires_at: expiresAt,
       created_at: nowDate.toISOString(),
     });
-    return rawToken;
+    return { token: rawToken, expiresAt };
   }
 
   async listSupportedCities(): Promise<string[]> {
@@ -415,7 +415,7 @@ export class TwiggyService {
     diet?: DietType;
     allergens?: string[];
     budget?: number | null;
-  }): Promise<{ token: string; user: PublicUser }> {
+  }): Promise<{ token: string; expires_at: string; user: PublicUser }> {
     const email = input.email.trim().toLowerCase();
     const existing = await this.repo.findUserByEmail(email);
     if (existing) {
@@ -438,14 +438,14 @@ export class TwiggyService {
       created_at: this.now().toISOString(),
     };
     const created = await this.repo.createUser(user);
-    const token = await this.issueSession(created.id);
-    return { token, user: this.toPublicUser(created) };
+    const { token, expiresAt } = await this.issueSession(created.id);
+    return { token, expires_at: expiresAt, user: this.toPublicUser(created) };
   }
 
   async logIn(input: {
     email: string;
     password: string;
-  }): Promise<{ token: string; user: PublicUser }> {
+  }): Promise<{ token: string; expires_at: string; user: PublicUser }> {
     const email = input.email.trim().toLowerCase();
     const user = await this.repo.findUserByEmail(email);
     if (!user || !user.password_hash) {
@@ -455,8 +455,8 @@ export class TwiggyService {
     if (!valid) {
       throw new TwiggyError('INVALID_CREDENTIALS', 'Invalid email or password.', 401);
     }
-    const token = await this.issueSession(user.id);
-    return { token, user: this.toPublicUser(user) };
+    const { token, expiresAt } = await this.issueSession(user.id);
+    return { token, expires_at: expiresAt, user: this.toPublicUser(user) };
   }
 
   async logOut(rawToken: string): Promise<void> {

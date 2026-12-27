@@ -34,12 +34,23 @@ function waitMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+let inMemoryCsrfToken: string | null = null;
+
+export function setCsrfToken(token: string | null): void {
+  inMemoryCsrfToken = token && token.trim() ? token.trim() : null;
+}
+
+export function getCsrfToken(): string | null {
+  return inMemoryCsrfToken;
+}
+
 export async function requestJson<T>(
   path: string,
   options: {
     method?: string;
     token?: string | null;
     body?: unknown;
+    csrfToken?: string | null;
     fetchImpl?: typeof fetch;
     retryDelaysMs?: ReadonlyArray<number>;
   } = {},
@@ -53,6 +64,12 @@ export async function requestJson<T>(
   if (options.token) {
     headers.Authorization = `Bearer ${options.token}`;
   }
+  if (!canRetry) {
+    const csrf = options.csrfToken !== undefined ? options.csrfToken : inMemoryCsrfToken;
+    if (csrf) {
+      headers['X-CSRF-Token'] = csrf;
+    }
+  }
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
@@ -64,6 +81,7 @@ export async function requestJson<T>(
       res = await fetchFn(path, {
         method,
         headers,
+        credentials: 'include',
         body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       });
     } catch {
@@ -106,7 +124,7 @@ export async function requestJson<T>(
   }
 }
 
-export function signUp(payload: {
+export async function signUp(payload: {
   email: string;
   password: string;
   address?: string;
@@ -115,125 +133,133 @@ export function signUp(payload: {
   allergens?: string[];
   budget?: number | null;
 }) {
-  return requestJson<{ token: string; user: PublicUser }>('/api/auth/signup', {
-    method: 'POST',
-    body: payload,
-  });
+  const res = await requestJson<{ user: PublicUser; csrf_token?: string; expires_at?: string }>(
+    '/api/auth/signup',
+    {
+      method: 'POST',
+      body: payload,
+    },
+  );
+  setCsrfToken(res.csrf_token ?? null);
+  return res;
 }
 
-export function logIn(payload: { email: string; password: string }) {
-  return requestJson<{ token: string; user: PublicUser }>('/api/auth/login', {
-    method: 'POST',
-    body: payload,
-  });
+export async function logIn(payload: { email: string; password: string }) {
+  const res = await requestJson<{ user: PublicUser; csrf_token?: string; expires_at?: string }>(
+    '/api/auth/login',
+    {
+      method: 'POST',
+      body: payload,
+    },
+  );
+  setCsrfToken(res.csrf_token ?? null);
+  return res;
 }
 
-export function logOut(token: string) {
-  return requestJson<{ ok: boolean }>('/api/auth/logout', {
-    method: 'POST',
-    token,
-  });
+export async function fetchMe() {
+  const res = await requestJson<{ user: PublicUser; csrf_token?: string }>('/api/me');
+  if (res.csrf_token) {
+    setCsrfToken(res.csrf_token);
+  }
+  return res;
+}
+
+export async function logOut() {
+  try {
+    return await requestJson<{ ok: boolean }>('/api/auth/logout', {
+      method: 'POST',
+    });
+  } finally {
+    setCsrfToken(null);
+  }
 }
 
 export function fetchSupportedCities() {
   return requestJson<{ cities: string[] }>('/api/meta/cities');
 }
 
-export function fetchRestaurantMenu(token: string, restaurantId: string) {
+export function fetchRestaurantMenu(restaurantId: string) {
   return requestJson<{ restaurant: PublicRestaurant; dishes: DishMenuItem[] }>(
     `/api/restaurants/${encodeURIComponent(restaurantId)}/menu`,
-    { token },
   );
 }
 
-export function updateProfile(
-  token: string,
-  payload: {
-    address: string;
-    city: string;
-    diet: DietType;
-    allergens: string[];
-    budget: number | null;
-  },
-) {
+export function updateProfile(payload: {
+  address: string;
+  city: string;
+  diet: DietType;
+  allergens: string[];
+  budget: number | null;
+}) {
   return requestJson<{ user: PublicUser; city_changed: boolean }>('/api/me', {
     method: 'PUT',
-    token,
     body: payload,
   });
 }
 
-export function fetchCart(token: string) {
-  return requestJson<CartView>('/api/cart', { token });
+export function fetchCart() {
+  return requestJson<CartView>('/api/cart');
 }
 
-export function updateCartItemDelta(token: string, dishId: string, quantityDelta: number) {
+export function updateCartItemDelta(dishId: string, quantityDelta: number) {
   return requestJson<CartView>('/api/cart/items', {
     method: 'POST',
-    token,
     body: { dish_id: dishId, quantity: quantityDelta },
   });
 }
 
-export function removeCartItem(token: string, dishId: string) {
+export function removeCartItem(dishId: string) {
   return requestJson<CartView>(`/api/cart/items/${encodeURIComponent(dishId)}`, {
     method: 'DELETE',
-    token,
   });
 }
 
-export function clearCart(token: string) {
+export function clearCart() {
   return requestJson<CartView>('/api/cart', {
     method: 'DELETE',
-    token,
   });
 }
 
-export function previewOrder(token: string) {
+export function previewOrder() {
   return requestJson<OrderPreviewView>('/api/orders/preview', {
     method: 'POST',
-    token,
     body: {},
   });
 }
 
-export function confirmAndPlaceOrder(
-  token: string,
-  payload: { confirmation_id: string; second_approval_total?: number },
-) {
+export function confirmAndPlaceOrder(payload: {
+  confirmation_id: string;
+  second_approval_total?: number;
+}) {
   return requestJson<OrderView>('/api/orders/confirm', {
     method: 'POST',
-    token,
     body: payload,
   });
 }
 
-export function fetchOrders(token: string) {
-  return requestJson<{ orders: OrderView[] }>('/api/orders', { token });
+export function fetchOrders() {
+  return requestJson<{ orders: OrderView[] }>('/api/orders');
 }
 
-export function fetchOrder(token: string, orderId: string) {
-  return requestJson<OrderView>(`/api/orders/${encodeURIComponent(orderId)}`, { token });
+export function fetchOrder(orderId: string) {
+  return requestJson<OrderView>(`/api/orders/${encodeURIComponent(orderId)}`);
 }
 
-export function advanceOrderStatus(token: string, orderId: string) {
+export function advanceOrderStatus(orderId: string) {
   return requestJson<OrderView>(`/api/orders/${encodeURIComponent(orderId)}/advance`, {
     method: 'POST',
-    token,
   });
 }
 
-export function cancelOrder(token: string, orderId: string) {
+export function cancelOrder(orderId: string) {
   return requestJson<OrderView>(`/api/orders/${encodeURIComponent(orderId)}/cancel`, {
     method: 'POST',
-    token,
   });
 }
 
-export function fetchChatHistory(token: string) {
+export function fetchChatHistory() {
   return requestJson<{ messages: ChatMessageView[]; preview: OrderPreviewView | null }>(
     '/api/chat/history',
-    { token },
   );
 }
 
@@ -243,33 +269,34 @@ export interface ChatResetResponse {
   cart_item_count: number;
 }
 
-export function startNewChat(token: string) {
+export function startNewChat() {
   return requestJson<ChatResetResponse>('/api/chat/new', {
     method: 'POST',
-    token,
   });
 }
 
-export function clearChatHistory(token: string) {
+export function clearChatHistory() {
   return requestJson<ChatResetResponse>('/api/chat/history', {
     method: 'DELETE',
-    token,
   });
 }
 
 export async function streamGenieChat(
-  token: string,
   message: string,
   onEvent: (event: ChatStreamEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  };
+  if (inMemoryCsrfToken) {
+    headers['X-CSRF-Token'] = inMemoryCsrfToken;
+  }
   const res = await fetch('/api/chat/stream', {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-    },
+    headers,
+    credentials: 'include',
     body: JSON.stringify({ message }),
     signal,
   });
