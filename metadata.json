@@ -1,0 +1,6 @@
+{
+  "name": "Twiggy Genie",
+  "description": "TypeScript Express and MCP food-ordering backend with dataset seeding, user token hashing, order simulation, and centralized safety enforcement.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
