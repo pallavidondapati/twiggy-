@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { Check } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Check, RefreshCw } from 'lucide-react';
 import { ApiError, fetchSupportedCities, updateProfile } from '../api.ts';
 import {
   DIET_OPTIONS,
@@ -15,7 +15,9 @@ interface ProfileViewProps {
 
 export function ProfileView({ user, onUserUpdated }: ProfileViewProps) {
   const [supportedCities, setSupportedCities] = useState<string[]>([]);
-  const [citiesLoaded, setCitiesLoaded] = useState(false);
+  const [citiesLoading, setCitiesLoading] = useState(true);
+  const [citiesError, setCitiesError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
 
   const [address, setAddress] = useState(user.address);
   const [city, setCity] = useState(user.city || '');
@@ -26,23 +28,42 @@ export function ProfileView({ user, onUserUpdated }: ProfileViewProps) {
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    fetchSupportedCities()
-      .then((res) => {
-        if (!active) return;
-        setSupportedCities(res.cities);
-        setCitiesLoaded(true);
-      })
-      .catch(() => {
-        if (!active) return;
+  const loadCities = useCallback(async () => {
+    setCitiesLoading(true);
+    setCitiesError(null);
+    try {
+      const res = await fetchSupportedCities();
+      if (!mountedRef.current) return;
+      if (!res || !Array.isArray(res.cities) || res.cities.length === 0) {
         setSupportedCities([]);
-        setCitiesLoaded(true);
-      });
-    return () => {
-      active = false;
-    };
+        setCitiesError('Could not load delivery cities. Please try again.');
+        return;
+      }
+      setSupportedCities(res.cities);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setSupportedCities([]);
+      setCitiesError(
+        err instanceof ApiError
+          ? err.message
+          : 'Could not load delivery cities. Please try again.',
+      );
+    } finally {
+      if (mountedRef.current) {
+        setCitiesLoading(false);
+      }
+    }
   }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    loadCities();
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [loadCities]);
+
+  const citiesLoaded = !citiesLoading && !citiesError && supportedCities.length > 0;
 
   const isSupportedCity = (value: string) => {
     const clean = value.trim().toLowerCase();
@@ -119,7 +140,12 @@ export function ProfileView({ user, onUserUpdated }: ProfileViewProps) {
 
         <form onSubmit={handleSubmit} noValidate className="space-y-5">
           <div className="space-y-1.5">
-            {supportedCities.length > 0 && (
+            {citiesLoading && (
+              <p className="text-xs text-[#78716C]" role="status">
+                Loading cities...
+              </p>
+            )}
+            {!citiesLoading && !citiesError && supportedCities.length > 0 && (
               <p className="text-xs text-[#57534E]">
                 We deliver in: {supportedCities.join(', ')}
               </p>
@@ -132,16 +158,23 @@ export function ProfileView({ user, onUserUpdated }: ProfileViewProps) {
                 id="prof-city"
                 required
                 aria-required="true"
-                aria-invalid={cityEmpty || cityUnsupported}
+                disabled={citiesLoading || Boolean(citiesError) || supportedCities.length === 0}
+                aria-invalid={citiesLoaded && (cityEmpty || cityUnsupported)}
                 value={citySelectValue}
                 onChange={(e) => {
                   setCity(e.target.value);
                   setSavedMessage(null);
                   setError(null);
                 }}
-                className="w-full sm:w-64 min-h-[44px] rounded-xl border border-[#D6CFC4] bg-white px-3 text-sm text-[#1C1917] focus:outline-none focus:border-[#C2410C]"
+                className="w-full sm:w-64 min-h-[44px] rounded-xl border border-[#D6CFC4] bg-white px-3 text-sm text-[#1C1917] focus:outline-none focus:border-[#C2410C] disabled:bg-[#FAF8F5] disabled:text-[#78716C]"
               >
-                <option value="">Select your city</option>
+                <option value="">
+                  {citiesLoading
+                    ? 'Loading cities...'
+                    : citiesError
+                      ? 'Cities unavailable'
+                      : 'Select your city'}
+                </option>
                 {supportedCities.map((c) => (
                   <option key={c} value={c}>
                     {c}
@@ -159,6 +192,22 @@ export function ProfileView({ user, onUserUpdated }: ProfileViewProps) {
                 </span>
               )}
             </div>
+            {citiesError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800 flex flex-wrap items-center justify-between gap-2"
+              >
+                <span>{citiesError}</span>
+                <button
+                  type="button"
+                  onClick={loadCities}
+                  className="min-h-[36px] px-3 rounded-lg bg-white border border-red-200 text-xs font-semibold text-red-800 inline-flex items-center gap-1.5 hover:bg-red-100/60 transition-colors shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Try again</span>
+                </button>
+              </div>
+            )}
             {willChangeCity && (
               <p className="text-xs text-[#78716C] pt-0.5">
                 Changing your city clears your cart and cancels any active order preview.

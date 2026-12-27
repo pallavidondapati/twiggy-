@@ -2575,6 +2575,67 @@ describe('Dataset cities, secure HttpOnly session cookies, CSRF protection, and 
       setCsrfToken(null);
     }
   });
+
+  it('allows a completely logged-out visitor to fetch cities from the dataset and sign up with one', async () => {
+    // 1. Fetch city list with NO Authorization header and NO cookie
+    const citiesRes = await fetch(`${baseUrl}/api/meta/cities`);
+    assert.equal(citiesRes.status, 200);
+    assert.equal(citiesRes.headers.get('cache-control'), 'no-store');
+    const citiesBody = (await citiesRes.json()) as { cities: string[] };
+    assert.deepEqual(citiesBody.cities, [
+      'Bengaluru',
+      'Chennai',
+      'Delhi',
+      'Hyderabad',
+      'Mumbai',
+      'Pune',
+    ]);
+
+    // 2. Sign up a brand-new logged-out user using a city returned by the endpoint
+    const chosenCity = citiesBody.cities[3]; // Hyderabad
+    const email = `loggedout.signup.${Date.now()}@example.com`;
+    const signupRes = await fetch(`${baseUrl}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email,
+        password: 'safe-password-999',
+        city: chosenCity,
+        address: '8 Banjara Hills',
+        diet: 'veg',
+      }),
+    });
+    assert.equal(signupRes.status, 201);
+    const signupBody = (await signupRes.json()) as {
+      user: { email: string; city: string; address: string };
+    };
+    assert.equal(signupBody.user.email, email);
+    assert.equal(signupBody.user.city, chosenCity);
+
+    // 3. Verify the issued HttpOnly session cookie authenticates GET /api/me
+    const sessionVal = extractCookieValue(getSetCookies(signupRes), SESSION_COOKIE_NAME);
+    assert.ok(sessionVal);
+    const meRes = await fetch(`${baseUrl}/api/me`, {
+      headers: { Cookie: `${SESSION_COOKIE_NAME}=${encodeURIComponent(sessionVal)}` },
+    });
+    assert.equal(meRes.status, 200);
+    const meBody = (await meRes.json()) as { user: { email: string; city: string } };
+    assert.equal(meBody.user.email, email);
+    assert.equal(meBody.user.city, chosenCity);
+  });
+
+  it('returns 503 CITIES_UNAVAILABLE if the dataset city list is empty or transiently fails', async () => {
+    const origListRestaurants = repo.listRestaurants.bind(repo);
+    repo.listRestaurants = async () => [];
+    try {
+      const emptyRes = await fetch(`${baseUrl}/api/meta/cities`);
+      assert.equal(emptyRes.status, 503);
+      const body = (await emptyRes.json()) as { error: string; message: string };
+      assert.equal(body.error, 'CITIES_UNAVAILABLE');
+    } finally {
+      repo.listRestaurants = origListRestaurants;
+    }
+  });
 });
 
 

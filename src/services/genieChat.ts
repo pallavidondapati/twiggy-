@@ -742,6 +742,15 @@ function buildConversationTranscript(history: ChatMessageRecord[], newMessage: s
   return `Recent conversation:\n${lines.join('\n')}\n\nRespond to the latest User message.`;
 }
 
+export interface ChatUsageSummary {
+  input_tokens: number;
+  output_tokens: number;
+  thought_tokens: number;
+  cached_tokens: number;
+  tool_use_tokens: number;
+  total_tokens: number;
+}
+
 export type ChatStreamEvent =
   | { type: 'text_delta'; text: string }
   | { type: 'tool_call'; entry: Pick<ToolCallLogEntry, 'id' | 'name' | 'args'> }
@@ -749,7 +758,13 @@ export type ChatStreamEvent =
   | { type: 'cart_update'; cart: unknown }
   | { type: 'preview_update'; preview: unknown | null }
   | { type: 'order_update'; order: unknown }
-  | { type: 'done'; message: ChatMessageRecord }
+  | {
+      type: 'done';
+      message: ChatMessageRecord;
+      model?: string;
+      rounds?: number;
+      usage?: ChatUsageSummary;
+    }
   | { type: 'error'; code: string; message: string };
 
 export interface InteractionStreamRequest {
@@ -909,7 +924,7 @@ async function emitDirectResponse(
   const cleanText = stripInternalIdsFromReply(text).trim();
   emit({ type: 'text_delta', text: cleanText });
   const saved = await service.saveChatMessage(user, 'assistant', cleanText, toolCalls);
-  emit({ type: 'done', message: saved });
+  emit({ type: 'done', message: saved, model: 'direct', rounds: 0 });
 }
 
 export async function runGenieChatTurn(params: {
@@ -1167,8 +1182,19 @@ export async function runGenieChatTurn(params: {
   let lastToolError: { name: string; code?: string; message: string } | null = null;
   let lastCartView: CartView | null = null;
   let lastOrderView: { id: string; restaurant_name: string; status: string; total_amount: number } | null = null;
+  let roundsCompleted = 0;
+  let sawUsage = false;
+  const usageTotals: ChatUsageSummary = {
+    input_tokens: 0,
+    output_tokens: 0,
+    thought_tokens: 0,
+    cached_tokens: 0,
+    tool_use_tokens: 0,
+    total_tokens: 0,
+  };
 
   for (let round = 0; round < maxToolRounds; round += 1) {
+    roundsCompleted += 1;
     let stream: AsyncIterable<unknown>;
     try {
       stream = await streamFactory({
@@ -1220,7 +1246,18 @@ export async function runGenieChatTurn(params: {
           index?: number;
           step?: Record<string, unknown>;
           delta?: Record<string, unknown>;
-          interaction?: { id?: string; steps?: Array<Record<string, unknown>> };
+          interaction?: {
+            id?: string;
+            steps?: Array<Record<string, unknown>>;
+            usage?: {
+              total_input_tokens?: number;
+              total_output_tokens?: number;
+              total_thought_tokens?: number;
+              total_cached_tokens?: number;
+              total_tool_use_tokens?: number;
+              total_tokens?: number;
+            };
+          };
           error?: { message?: string; code?: string; status?: number };
         };
 
@@ -1292,6 +1329,23 @@ export async function runGenieChatTurn(params: {
           completedInteractionId = ev.interaction.id;
           if (Array.isArray(ev.interaction.steps)) {
             completedSteps = ev.interaction.steps;
+          }
+          if (ev.interaction.usage && typeof ev.interaction.usage === 'object') {
+            const u = ev.interaction.usage;
+            if (
+              typeof u.total_input_tokens === 'number' ||
+              typeof u.total_output_tokens === 'number' ||
+              typeof u.total_tokens === 'number'
+            ) {
+              sawUsage = true;
+              usageTotals.input_tokens += u.total_input_tokens ?? 0;
+              usageTotals.output_tokens += u.total_output_tokens ?? 0;
+              usageTotals.thought_tokens += u.total_thought_tokens ?? 0;
+              usageTotals.cached_tokens += u.total_cached_tokens ?? 0;
+              usageTotals.tool_use_tokens += u.total_tool_use_tokens ?? 0;
+              usageTotals.total_tokens +=
+                u.total_tokens ?? (u.total_input_tokens ?? 0) + (u.total_output_tokens ?? 0);
+            }
           }
         }
       }
@@ -1518,5 +1572,11 @@ export async function runGenieChatTurn(params: {
     finalText,
     collectedToolCalls,
   );
-  emit({ type: 'done', message: savedAssistant });
+  emit({
+    type: 'done',
+    message: savedAssistant,
+    model,
+    rounds: roundsCompleted,
+    ...(sawUsage ? { usage: usageTotals } : {}),
+  });
 }

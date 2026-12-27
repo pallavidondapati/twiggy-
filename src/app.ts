@@ -290,10 +290,18 @@ export function createApp(options: CreateAppOptions) {
     res.json({ ok: true, service: 'twiggy-genie' });
   });
 
-  // Exact list of supported delivery cities derived from the live dataset
+  // Exact list of supported delivery cities derived from the live dataset (public, no login required)
   app.get('/api/meta/cities', async (_req: Request, res: Response) => {
     try {
+      res.setHeader('Cache-Control', 'no-store');
       const cities = await service.listSupportedCities();
+      if (!Array.isArray(cities) || cities.length === 0) {
+        res.status(503).json({
+          error: 'CITIES_UNAVAILABLE',
+          message: 'Delivery cities are temporarily unavailable. Please try again.',
+        });
+        return;
+      }
       res.json({ cities });
     } catch (error) {
       sendError(res, error);
